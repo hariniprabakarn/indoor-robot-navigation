@@ -1,0 +1,349 @@
+[
+  {
+    "id": "robot_flow",
+    "type": "tab",
+    "label": "ESP-NOW + MQTT Robot Navigation",
+    "disabled": false,
+    "info": "Receives ESP-NOW RSSI via MQTT from ESP32, estimates position; Mosquitto broker required. AUTO is experimental."
+  },
+  {
+    "id": "mqtt_in_telemetry",
+    "type": "mqtt in",
+    "z": "robot_flow",
+    "name": "ESP32 telemetry (MQTT)",
+    "topic": "robot/telemetry",
+    "qos": "0",
+    "datatype": "auto",
+    "broker": "mqtt_broker",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 185,
+    "y": 100,
+    "wires": [
+      [
+        "fn_telemetry"
+      ]
+    ]
+  },
+  {
+    "id": "fn_telemetry",
+    "type": "function",
+    "z": "robot_flow",
+    "name": "Filter RSSI + localize",
+    "x": 425,
+    "y": 100,
+    "wires": [
+      []
+    ],
+    "func": "// Receives ESP-NOW readings forwarded by ESP32 using MQTT.\n// This code is part of the imported Node-RED flow; no npm libraries required.\nconst cal = {\"description\":\"Calibration based on 3,000 unique raw ESP-NOW RSSI readings from 10 known coordinates.\",\"beacons\":[{\"beacon_id\":1,\"mac\":\"02:00:00:00:00:01\",\"x_m\":9.0,\"y_m\":0.0,\"A_dBm_at_1m\":-43.18982,\"pathloss_exponent_n\":1.89803,\"r2_on_calibration_points\":0.53711,\"rssi_rmse_dBm\":4.87014},{\"beacon_id\":2,\"mac\":\"02:00:00:00:00:02\",\"x_m\":0.0,\"y_m\":0.0,\"A_dBm_at_1m\":-48.29782,\"pathloss_exponent_n\":3.46237,\"r2_on_calibration_points\":0.73189,\"rssi_rmse_dBm\":5.03115},{\"beacon_id\":3,\"mac\":\"02:00:00:00:00:03\",\"x_m\":2.0,\"y_m\":11.0,\"A_dBm_at_1m\":-63.79944,\"pathloss_exponent_n\":1.63239,\"r2_on_calibration_points\":0.74478,\"rssi_rmse_dBm\":4.09052}],\"fingerprints\":[{\"x_m\":1.5,\"y_m\":0.0,\"median_rssi_dBm\":[-55.0,-53.0,-82.0]},{\"x_m\":2.0,\"y_m\":4.5,\"median_rssi_dBm\":[-54.0,-81.0,-74.0]},{\"x_m\":2.0,\"y_m\":6.0,\"median_rssi_dBm\":[-66.0,-79.0,-69.0]},{\"x_m\":2.0,\"y_m\":7.5,\"median_rssi_dBm\":[-71.0,-81.0,-68.0]},{\"x_m\":2.0,\"y_m\":9.0,\"median_rssi_dBm\":[-65.0,-84.0,-67.0]},{\"x_m\":2.0,\"y_m\":10.5,\"median_rssi_dBm\":[-65.0,-86.0,-64.0]},{\"x_m\":3.0,\"y_m\":0.0,\"median_rssi_dBm\":[-55.0,-67.0,-79.0]},{\"x_m\":4.5,\"y_m\":0.0,\"median_rssi_dBm\":[-50.0,-68.0,-82.0]},{\"x_m\":6.0,\"y_m\":0.0,\"median_rssi_dBm\":[-51.0,-70.0,-84.0]},{\"x_m\":7.5,\"y_m\":0.0,\"median_rssi_dBm\":[-52.0,-68.0,-89.0]}],\"notes\":[\"Duplicate uploads were detected with SHA-256; each physical measurement is included once.\",\"RSSI medians from unique raw files were verified against the supplied summary files.\",\"Calibration positions lie only along y=0 and x=2; this is not a full 2D training grid.\",\"RSSI-derived distance alone is not reliable enough to guarantee precise autonomous navigation.\",\"ESP-NOW transmitter beacons are normally on a channel shared with the receiver Wi-Fi interface.\"]};\nconst now = Date.now();\nlet state = flow.get('robotState') || {\n  samples: [[],[],[]], beacons: [{},{},{}],\n  pose: {valid:false}, robot: {online:false,motion:'S'},\n  target: null, auto:false, headingDeg:0, status:'Waiting for ESP32',\n  lastCommandAt:0, arrivals:0, badProgress:0\n};\nlet packet;\ntry {\n  packet = (typeof msg.payload === 'string') ? JSON.parse(msg.payload) : msg.payload;\n  if (Buffer.isBuffer(packet)) packet = JSON.parse(packet.toString('utf8'));\n} catch (e) { node.warn('Ignoring invalid MQTT JSON'); return null; }\nif (!packet || !packet.type) return null;\nif (packet.type === 'status' || packet.type === 'hello') {\n  state.robot.online = true;\n  state.robot.lastSeen = now;\n}\nif (packet.type === 'status') {\n  const token = Number(packet.boot);\n  if (Number.isFinite(token) && token >= 0 && token <= 4294967295) {\n    if (Number.isFinite(state.robot.boot) && state.robot.boot !== token) {\n      // ESP32 reboot invalidates assumed heading, prior RSSI samples and AUTO.\n      state.auto = false;\n      state.pose = {valid:false};\n      state.samples = [[],[],[]];\n      state.status = 'ESP32 rebooted; set heading again, then re-arm AUTO';\n    }\n    state.robot.boot = token;\n  }\n  state.robot.motion = packet.motion;\n  state.robot.channel = packet.channel;\n  state.robot.clients = packet.clients;\n} else if (packet.type === 'rssi') {\n  const idx = Number(packet.id) - 1;\n  const r = Number(packet.rssi);\n  if (idx < 0 || idx >= 3 || !Number.isFinite(r) || r > -10 || r < -110) return null;\n  state.samples[idx].push({value:r, time:now});\n  state.samples[idx] = state.samples[idx].filter(s => now - s.time <= 20000).slice(-7);\n  state.beacons[idx].lastSeen = now;\n}\nfunction median(list) {\n  const xs=list.map(x=>x.value).sort((a,b)=>a-b);\n  return xs.length%2 ? xs[(xs.length-1)/2] : (xs[xs.length/2-1]+xs[xs.length/2])/2;\n}\nconst obs=[];\nlet ready=true;\nfor (let i=0; i<3; i++) {\n  const arr=state.samples[i].filter(s=>now-s.time<=20000);\n  const last=arr.length?arr[arr.length-1].time:0;\n  const fresh=arr.length>=3 && now-last<10000;\n  state.beacons[i]={rssi:arr.length?median(arr):null,\n                    samples:arr.length, lastSeen:last || null, ageMs:last?now-last:null, fresh};\n  if(!fresh) ready=false;\n  obs.push(arr.length?median(arr):null);\n}\nif(ready){\n  // Weighted RSSI nonlinear least squares, evaluated on the operating area.\n  // Model: RSSI=A-10*n*log10(distance). RMSEs come from all uploaded data.\n  function score(x,y) {\n    let total=0, raw=0;\n    for(let i=0;i<3;i++) {\n      const b=cal.beacons[i];\n      const d=Math.max(0.5,Math.hypot(x-b.x_m,y-b.y_m));\n      const pred=b.A_dBm_at_1m-10*b.pathloss_exponent_n*Math.log10(d);\n      const residual=obs[i]-pred;\n      const normalized=residual/b.rssi_rmse_dBm;\n      total+=normalized*normalized;\n      raw+=residual*residual;\n    }\n    return {total, raw};\n  }\n  let best={total:Infinity,x:0,y:0,raw:Infinity};\n  for(let x=0;x<=9.001;x+=0.3) {\n    for(let y=0;y<=11.001;y+=0.3) {\n      const s=score(x,y);\n      if(s.total<best.total)best={...s,x,y};\n    }\n  }\n  const cx=best.x,cy=best.y;\n  for(let x=Math.max(0,cx-0.35);x<=Math.min(9,cx+0.35);x+=0.05) {\n    for(let y=Math.max(0,cy-0.35);y<=Math.min(11,cy+0.35);y+=0.05) {\n      const s=score(x,y);\n      if(s.total<best.total)best={...s,x,y};\n    }\n  }\n  // Fingerprints from all 10 unique measured coordinates, used for correction\n  // only for VERY similar patterns; elsewhere rely on the regression model.\n  let fpBest={error:Infinity,x:0,y:0};\n  for(const f of cal.fingerprints){\n    const delta=Math.hypot(...obs.map((r,i)=>r-f.median_rssi_dBm[i]));\n    if(delta<fpBest.error)fpBest={error:delta,x:f.x_m,y:f.y_m};\n  }\n  const correction = fpBest.error<=4 ? 0.65 : (fpBest.error<=6 ? 0.25 : 0);\n  const estimatedX=best.x*(1-correction)+fpBest.x*correction;\n  const estimatedY=best.y*(1-correction)+fpBest.y*correction;\n  state.pose={valid:true,x:Math.round(estimatedX*100)/100,\n      y:Math.round(estimatedY*100)/100,\n      modelX:Math.round(best.x*100)/100, modelY:Math.round(best.y*100)/100,\n      fingerprintX:fpBest.x, fingerprintY:fpBest.y,\n      fingerprintDifferenceDb:Math.round(fpBest.error*10)/10,\n      fitResidualDb:Math.round(Math.sqrt(best.raw/3)*10)/10,\n      method:correction?'hybrid':'regression', time:now};\n  if(!state.auto && state.status==='Waiting for ESP32') state.status='Receiving all 3 beacons';\n} else if (state.pose && state.pose.valid && (now-state.pose.time>12000)) {\n  state.pose.valid=false;\n  if(state.auto){state.auto=false;state.status='Paused: beacon samples are stale';}\n}\nflow.set('robotState',state);\nreturn null;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": []
+  },
+  {
+    "id": "nav_tick",
+    "type": "inject",
+    "z": "robot_flow",
+    "name": "Navigation tick (every 2s)",
+    "x": 170,
+    "y": 240,
+    "wires": [
+      [
+        "fn_nav"
+      ]
+    ],
+    "props": [
+      {
+        "p": "payload",
+        "v": "tick",
+        "vt": "str"
+      }
+    ],
+    "repeat": "2",
+    "crontab": "",
+    "once": true,
+    "onceDelay": "3",
+    "topic": ""
+  },
+  {
+    "id": "fn_nav",
+    "type": "function",
+    "z": "robot_flow",
+    "name": "Navigation: turn / move / stop",
+    "x": 390,
+    "y": 240,
+    "wires": [
+      [
+        "fn_mqtt_encode",
+        "dbg_commands"
+      ]
+    ],
+    "func": "// A deliberately conservative, experimental navigation state machine.\n// Heading=0 means robot faces +X; 90 means +Y.\nconst now=Date.now();\nlet st=flow.get('robotState');\nif(!st || !st.auto) return null;\nfunction stop(reason){st.auto=false;st.status=reason;flow.set('robotState',st);msg.payload='S';return msg;}\nif(!st.target || !st.pose || !st.pose.valid || now-st.pose.time>11000)\n  return stop('Stopped: no fresh 3-beacon position');\nif(!st.robot.online || now-st.robot.lastSeen>8000)\n  return stop('Stopped: ESP32 communication lost');\nif(now - (st.lastCommandAt || 0) < 5300) return null; // collect fresh RSSI between moves\nconst dx=st.target.x-st.pose.x;\nconst dy=st.target.y-st.pose.y;\nconst dist=Math.hypot(dx,dy);\nst.distanceToTarget=Math.round(dist*100)/100;\n// 2.0 m tolerance reflects the measured localization uncertainty.\nif(dist<=2.0){\n  st.arrivals=(st.arrivals||0)+1;\n  if(st.arrivals>=3) return stop('Within ~2 m of target (estimated, verify visually)');\n  st.status='Checking arrival with additional RSSI samples';\n  flow.set('robotState',st);\n  return null;\n}\nst.arrivals=0;\nconst desired=Math.atan2(dy,dx)*180/Math.PI;\nconst heading=st.headingDeg||0;\nconst error=((desired-heading+540)%360)-180;\nlet command, duration;\nif(Math.abs(error)>18){\n  // This value is a PLACEHOLDER. Calibrate manually (see README).\n  const turningRateDegPerSec=st.turnRateDegPerSec || 100;\n  duration=Math.min(750,Math.max(130,Math.round(Math.abs(error)/turningRateDegPerSec*1000)));\n  command=error>0?'L':'R';\n  const signed=command==='L'?1:-1;\n  st.headingDeg=((heading+signed*turningRateDegPerSec*duration/1000)%360+360)%360;\n  st.status=`Turning ${command} ${duration} ms (assumed heading, not measured)`;\n} else {\n  command='F';\n  duration=650; // short movement burst, then a 5.3 s pause to remeasure\n  st.status=`Moving forward ${duration} ms; estimate ${dist.toFixed(1)} m to target`;\n}\nst.lastCommandAt=now;\nflow.set('robotState',st);\nmsg.payload=command+','+duration;\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": []
+  },
+  {
+    "id": "mqtt_out_commands",
+    "type": "mqtt out",
+    "z": "robot_flow",
+    "name": "Robot commands (MQTT)",
+    "topic": "robot/cmd",
+    "qos": "1",
+    "retain": "false",
+    "broker": "mqtt_broker",
+    "x": 815,
+    "y": 205,
+    "wires": []
+  },
+  {
+    "id": "dbg_commands",
+    "type": "debug",
+    "z": "robot_flow",
+    "name": "Movement commands",
+    "x": 720,
+    "y": 265,
+    "wires": [],
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto"
+  },
+  {
+    "id": "http_page",
+    "type": "http in",
+    "z": "robot_flow",
+    "name": "Dashboard GET /robot",
+    "x": 155,
+    "y": 340,
+    "wires": [
+      [
+        "page_template"
+      ]
+    ],
+    "url": "/robot",
+    "method": "get",
+    "upload": false,
+    "swaggerDoc": ""
+  },
+  {
+    "id": "page_template",
+    "type": "template",
+    "z": "robot_flow",
+    "name": "HTML dashboard",
+    "x": 425,
+    "y": 340,
+    "wires": [
+      [
+        "http_resp_page"
+      ]
+    ],
+    "field": "payload",
+    "fieldType": "msg",
+    "format": "handlebars",
+    "syntax": "mustache",
+    "template": "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>ESP32 Robot · Node-RED</title>\n<style>\n:root{color-scheme:dark;font:15px system-ui,-apple-system,Arial,sans-serif;background:#0a1220;color:#e8f0ff}\n*{box-sizing:border-box}body{margin:0 auto;max-width:1160px;padding:22px}\nh1{font-size:25px;margin:0 0 6px}.sub{color:#a5b4cc;margin:0 0 20px}\n.grid{display:grid;grid-template-columns:1.3fr 1fr;gap:16px}\n.panel{background:#111e31;border:1px solid #283954;border-radius:14px;padding:18px;margin-bottom:16px}\n.heading{display:flex;justify-content:space-between;align-items:center;gap:10px}\nh2{font-size:17px;margin:0 0 12px}.pill{background:#273449;border-radius:25px;padding:6px 10px;font-size:12px}\nsvg{width:100%;height:auto;background:#091626;border-radius:9px;border:1px solid #293b54}\n.fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}\nlabel{display:block;font-size:12px;color:#a5b4cc;margin:8px 0 4px}\ninput{width:100%;padding:11px;background:#0b182b;border:1px solid #3a4b65;border-radius:9px;color:#fff;font-size:15px}\nbutton{border:0;padding:11px 13px;background:#3b82f6;color:white;border-radius:9px;cursor:pointer;font-weight:650}\nbutton:hover{filter:brightness(1.16)}.green{background:#168451}.red{background:#bc2e42}.muted{background:#334155}\n.actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:14px}.actions button{flex:1}\n.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.stat{background:#17253b;padding:12px;border-radius:9px}\n.stat small{display:block;color:#9cacc4;margin-bottom:6px}.stat strong{font-size:20px}\n#status{color:#bdccec;font-size:14px;line-height:1.55}.warn{font-size:12px;color:#ffce7c;line-height:1.45}\n#message{min-height:20px;color:#ffce7c;font-size:13px}\n@media(max-width:800px){.grid{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}}\n</style></head><body>\n<h1>ESP32 Robot Navigation</h1><p class=\"sub\">Node-RED · ESP-NOW · L298N · 2-wheel chassis</p>\n<div class=\"grid\"><div>\n <section class=\"panel\">\n <div class=\"heading\"><h2>Map — coordinates in metres</h2><span class=\"pill\" id=\"connect\">Connecting...</span></div>\n <svg viewBox=\"0 0 560 560\" aria-label=\"Robot location map\">\n   <rect x=\"50\" y=\"22\" width=\"460\" height=\"484\" fill=\"#0c1a2b\" stroke=\"#53657c\"/>\n   <g id=\"grid\"></g><g id=\"path\"></g><g id=\"markers\"></g>\n </svg>\n <p class=\"warn\">Estimated location is noisy. This diagram is NOT a safety or obstacle detection system. Keep the test area clear.</p>\n </section>\n <section class=\"panel\"><h2>Live RSSI</h2><div class=\"stats\">\n <div class=\"stat\"><small>B1 (9,0)</small><strong id=\"b1\">—</strong></div>\n <div class=\"stat\"><small>B2 (0,0)</small><strong id=\"b2\">—</strong></div>\n <div class=\"stat\"><small>B3 (2,11)</small><strong id=\"b3\">—</strong></div>\n </div></section>\n</div><div>\n <section class=\"panel\"><h2>Estimated position</h2>\n <div class=\"stats\"><div class=\"stat\"><small>X</small><strong id=\"px\">—</strong></div>\n <div class=\"stat\"><small>Y</small><strong id=\"py\">—</strong></div>\n <div class=\"stat\"><small>Target distance</small><strong id=\"distance\">—</strong></div></div>\n <p id=\"quality\" class=\"sub\" style=\"margin:12px 0 0\"></p>\n </section>\n <section class=\"panel\"><h2>Target coordinates</h2>\n <div class=\"fields\"><div><label>X (0–9 m)</label><input id=\"tx\" type=\"number\" min=\"0\" max=\"9\" step=\"0.1\" value=\"6\"></div>\n <div><label>Y (0–11 m)</label><input id=\"ty\" type=\"number\" min=\"0\" max=\"11\" step=\"0.1\" value=\"5\"></div></div>\n <div class=\"actions\"><button onclick=\"send('target',{x:+document.getElementById('tx').value,y:+document.getElementById('ty').value})\">Set target</button></div>\n <p class=\"warn\">Setting a target DOES NOT start the motors.</p>\n </section>\n <section class=\"panel\"><h2>Set starting orientation</h2>\n <div class=\"fields\"><div><label>Heading (degrees)</label><input id=\"hd\" type=\"number\" min=\"0\" max=\"359\" value=\"0\"></div>\n <div><label>Turning rate (deg/s)</label><input id=\"rate\" type=\"number\" min=\"10\" max=\"360\" value=\"100\"></div></div>\n <div class=\"actions\"><button class=\"muted\" onclick=\"send('heading',{deg:+document.getElementById('hd').value})\">Save heading</button>\n <button class=\"muted\" onclick=\"send('turnrate',{degPerSec:+document.getElementById('rate').value})\">Save turn rate</button></div>\n <p class=\"warn\">0° = facing +X, 90° = facing +Y. Turning rate must be measured with a manual test.</p>\n </section>\n <section class=\"panel\"><h2>Motor controls</h2>\n <div class=\"actions\"><button class=\"green\" onclick=\"send('start')\">Start AUTO</button>\n <button class=\"red\" onclick=\"send('stop')\">EMERGENCY STOP</button></div>\n <p class=\"sub\" style=\"margin:12px 0 2px\">Manual step (AUTO switches off):</p>\n <div class=\"fields\"><div><label>Pulse duration (ms)</label><input id=\"pulse\" type=\"number\" min=\"50\" max=\"1200\" value=\"350\"></div>\n <div><label>&nbsp;</label><button class=\"muted\" style=\"width:100%\" onclick=\"send('manual',{direction:'S'})\">Stop motors</button></div></div>\n <div class=\"actions\"><button onclick=\"manual('F')\">Forward</button><button onclick=\"manual('B')\">Backward</button>\n <button onclick=\"manual('L')\">Turn left</button><button onclick=\"manual('R')\">Turn right</button></div>\n <p id=\"message\"></p></section>\n <section class=\"panel\"><h2>Robot status</h2><div id=\"status\">Waiting...</div></section>\n</div></div>\n<script>\nconst $=id=>document.getElementById(id);\nconst NS='http://www.w3.org/2000/svg';\nconst place=(x,y)=>[50+x/9*460,506-y/11*484];\nconst sEl=(tag,attrs,parent)=>{const n=document.createElementNS(NS,tag);Object.entries(attrs).forEach(([k,v])=>n.setAttribute(k,v));parent.appendChild(n);return n};\nconst labels=[{id:'B1',x:9,y:0},{id:'B2',x:0,y:0},{id:'B3',x:2,y:11}];\nfor(let x=0;x<=9;x++){let [a,b]=place(x,0);sEl('line',{x1:a,y1:22,x2:a,y2:506,stroke:'#273851','stroke-width':1},$('grid'));sEl('text',{x:a-4,y:529,fill:'#a8b8d0','font-size':12},$('grid')).textContent=x;}\nfor(let y=0;y<=11;y++){let [a,b]=place(0,y);sEl('line',{x1:50,y1:b,x2:510,y2:b,stroke:'#273851','stroke-width':1},$('grid'));sEl('text',{x:20,y:b+4,fill:'#a8b8d0','font-size':12},$('grid')).textContent=y;}\nlabels.forEach(b=>{let [x,y]=place(b.x,b.y);sEl('circle',{cx:x,cy:y,r:9,fill:'#8da6c6',stroke:'#d3dfff','stroke-width':2},$('markers'));sEl('text',{x:x+11,y:y-9,fill:'#dae6fc','font-size':13},$('markers')).textContent=b.id;});\nasync function send(op,extra={}){try{const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,...extra})});const data=await r.json();$('message').textContent=data.ok?(data.status||'Command sent'):(data.error||'Error');}catch(e){$('message').textContent='Cannot reach Node-RED: '+e.message;}}\nfunction manual(direction){send('manual',{direction,ms:+$('pulse').value});}\nasync function refresh(){try{const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();\n $('connect').textContent=s.robot?.online?'ESP32 connected':'ESP32 offline';\n for(let i=0;i<3;i++){const b=s.beacons?.[i];$('b'+(i+1)).textContent=b?.rssi==null?'—':b.rssi+' dBm';}\n const p=s.pose?.valid?s.pose:null;\n $('px').textContent=p?p.x.toFixed(2):'—';$('py').textContent=p?p.y.toFixed(2):'—';\n $('distance').textContent=p&&s.target?Math.hypot(s.target.x-p.x,s.target.y-p.y).toFixed(2)+' m':'—';\n $('quality').textContent=p?'Model residual: '+p.fitResidualDb+' dB · '+p.method+' · nearest fingerprint Δ='+p.fingerprintDifferenceDb+' dB':'Waiting for at least 3 recent readings from each beacon';\n $('status').textContent=(s.status||'')+' | AUTO '+(s.auto?'ON':'OFF')+' | Heading '+(s.headingDeg||0).toFixed(0)+'° | Motor '+(s.robot?.motion||'?');\n $('path').replaceChildren();let target=s.target;if(target){const [x,y]=place(target.x,target.y);sEl('circle',{cx:x,cy:y,r:13,fill:'none',stroke:'#35df99','stroke-width':3},$('path'));sEl('circle',{cx:x,cy:y,r:4,fill:'#35df99'},$('path'));}\n if(p){const [x,y]=place(p.x,p.y);if(target){const [tx,ty]=place(target.x,target.y);sEl('line',{x1:x,y1:y,x2:tx,y2:ty,stroke:'#35df99','stroke-dasharray':'7 5','stroke-width':2},$('path'));}\n sEl('circle',{cx:x,cy:y,r:11,fill:'#3b82f6',stroke:'#fff','stroke-width':2},$('path'));\n const angle=(s.headingDeg||0)*Math.PI/180;\n sEl('line',{x1:x,y1:y,x2:x+24*Math.cos(angle),y2:y-24*Math.sin(angle),stroke:'#a2d8ff','stroke-width':3,'stroke-linecap':'round'},$('path'));}\n}catch(e){$('connect').textContent='Node-RED disconnected';}}\nsetInterval(refresh,1500);refresh();\n</script></body></html>",
+    "output": "str"
+  },
+  {
+    "id": "http_resp_page",
+    "type": "http response",
+    "z": "robot_flow",
+    "name": "Send dashboard",
+    "x": 690,
+    "y": 340,
+    "wires": []
+  },
+  {
+    "id": "http_state",
+    "type": "http in",
+    "z": "robot_flow",
+    "name": "GET /api/state",
+    "x": 165,
+    "y": 410,
+    "wires": [
+      [
+        "fn_state"
+      ]
+    ],
+    "url": "/api/state",
+    "method": "get",
+    "upload": false,
+    "swaggerDoc": ""
+  },
+  {
+    "id": "fn_state",
+    "type": "function",
+    "z": "robot_flow",
+    "name": "Live state JSON",
+    "x": 415,
+    "y": 410,
+    "wires": [
+      [
+        "http_resp_state"
+      ]
+    ],
+    "func": "const now=Date.now();\nlet st=flow.get('robotState') || {samples:[[],[],[]],beacons:[{},{},{}],pose:{valid:false},robot:{online:false},target:null,auto:false,headingDeg:0,status:'Waiting for ESP32',arrivals:0};\nst.robot.online=!!st.robot.lastSeen && now-st.robot.lastSeen<8000;\nfor(const b of st.beacons){if(b && Number.isFinite(b.lastSeen)) {b.ageMs=now-b.lastSeen;b.fresh=(b.samples>=3 && b.ageMs<10000);}}\nif(st.pose && st.pose.valid && now-st.pose.time>12000)st.pose.valid=false;\nmsg.headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'};\nmsg.payload=JSON.stringify(st);\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": []
+  },
+  {
+    "id": "http_resp_state",
+    "type": "http response",
+    "z": "robot_flow",
+    "name": "Send state",
+    "x": 690,
+    "y": 410,
+    "wires": []
+  },
+  {
+    "id": "http_command",
+    "type": "http in",
+    "z": "robot_flow",
+    "name": "POST /api/cmd",
+    "x": 165,
+    "y": 490,
+    "wires": [
+      [
+        "fn_command"
+      ]
+    ],
+    "url": "/api/cmd",
+    "method": "post",
+    "upload": false,
+    "swaggerDoc": ""
+  },
+  {
+    "id": "fn_command",
+    "type": "function",
+    "z": "robot_flow",
+    "name": "Commands: target, auto, stop, manual",
+    "x": 425,
+    "y": 490,
+    "wires": [
+      [
+        "fn_mqtt_encode"
+      ],
+      [
+        "http_resp_cmd"
+      ]
+    ],
+    "func": "const now=Date.now();\nlet st=flow.get('robotState') || {samples:[[],[],[]],beacons:[{},{},{}],pose:{valid:false},robot:{online:false},target:null,auto:false,headingDeg:0,status:'Waiting for ESP32',lastCommandAt:0,arrivals:0};\nconst b=msg.req.body || {};\nlet robotCommand=null;\nlet result={ok:true};\nconst op=String(b.op||'');\nif(op==='target') {\n  const x=Number(b.x),y=Number(b.y);\n  if(!Number.isFinite(x)||!Number.isFinite(y)||x<0||x>9||y<0||y>11){result={ok:false,error:'Target must be within x=0..9, y=0..11'};}\n  else {st.target={x,y};st.auto=false;st.arrivals=0;st.status=`Target set: (${x}, ${y}). Auto is OFF.`;robotCommand='S';}\n} else if(op==='heading'){\n  const d=Number(b.deg);\n  if(!Number.isFinite(d)||d<0||d>=360)result={ok:false,error:'Heading must be 0..359 degrees'};\n  else {st.headingDeg=d;st.auto=false;st.status='Heading set to '+d+' degrees; auto is OFF';robotCommand='S';}\n} else if(op==='turnrate'){\n  const d=Number(b.degPerSec);\n  if(!Number.isFinite(d)||d<10||d>360)result={ok:false,error:'Turn rate must be 10..360 degrees/s'};\n  else {st.turnRateDegPerSec=d;st.auto=false;st.status='Turn rate calibrated: '+d+' deg/s';robotCommand='S';}\n} else if(op==='start'){\n  if(!st.target) result={ok:false,error:'Set a target first'};\n  else if(!st.pose||!st.pose.valid||now-st.pose.time>11000)\n    result={ok:false,error:'Wait for 3 fresh RSSI readings from each beacon'};\n  else if(!st.robot.online||now-st.robot.lastSeen>8000)\n    result={ok:false,error:'ESP32 not connected'};\n  else {st.auto=true;st.arrivals=0;st.lastCommandAt=0;st.status='Auto armed; waiting for next control tick';}\n} else if(op==='stop'){\n  st.auto=false;st.status='EMERGENCY STOP';robotCommand='S';\n} else if(op==='manual'){\n  const direction=String(b.direction||'');\n  const ms=Math.min(1200,Math.max(50,Math.round(Number(b.ms)||350)));\n  if(!['F','B','L','R','S'].includes(direction))result={ok:false,error:'Unknown manual direction'};\n  else {st.auto=false;st.status='Manual: '+direction+' '+ms+' ms';robotCommand=(direction==='S')?'S':`${direction},${ms}`;}\n} else {result={ok:false,error:'Unknown operation'};}\nflow.set('robotState',st);\nmsg.headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'};\nmsg.payload=JSON.stringify({...result,status:st.status});\nconst response=msg;\nreturn [robotCommand?{payload:robotCommand}:null,response];\n",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": []
+  },
+  {
+    "id": "http_resp_cmd",
+    "type": "http response",
+    "z": "robot_flow",
+    "name": "Reply to dashboard",
+    "x": 695,
+    "y": 540,
+    "wires": []
+  },
+  {
+    "id": "fn_mqtt_encode",
+    "type": "function",
+    "z": "robot_flow",
+    "name": "Attach current ESP32 boot token",
+    "func": "// Only send commands to the currently connected ESP32 boot session.\n// This also prevents retained commands left by previous ESP32 boots from moving it.\nconst st = flow.get('robotState');\nif (!st || !st.robot || !Number.isFinite(st.robot.boot)) {\n  node.warn('No ESP32 boot token yet; command not published');\n  return null;\n}\nif (!st.robot.online || !st.robot.lastSeen || Date.now()-st.robot.lastSeen>8000) {\n  node.warn('Robot heartbeat stale; command not published');\n  return null;\n}\nconst command = String(msg.payload || '');\nif (!/^(S|[FBLR],(?:[1-9][0-9]{1,3}))$/.test(command)) return null;\nmsg.payload = String(st.robot.boot) + '|' + command;\nmsg.topic = 'robot/cmd';\nmsg.retain = false; // MUST NOT retain movement commands\nmsg.qos = 1;\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 615,
+    "y": 205,
+    "wires": [
+      [
+        "mqtt_out_commands"
+      ]
+    ]
+  },
+  {
+    "id": "mqtt_in_availability",
+    "type": "mqtt in",
+    "z": "robot_flow",
+    "name": "ESP32 availability (online/offline)",
+    "topic": "robot/availability",
+    "qos": "0",
+    "datatype": "auto",
+    "broker": "mqtt_broker",
+    "nl": false,
+    "rap": true,
+    "rh": 0,
+    "inputs": 0,
+    "x": 190,
+    "y": 175,
+    "wires": [
+      [
+        "fn_availability"
+      ]
+    ]
+  },
+  {
+    "id": "fn_availability",
+    "type": "function",
+    "z": "robot_flow",
+    "name": "Disarm on reconnect / loss",
+    "func": "const value = String(msg.payload).trim().toLowerCase();\nlet st = flow.get('robotState') || {\n  samples:[[],[],[]],beacons:[{},{},{}],pose:{valid:false},\n  robot:{online:false},target:null,auto:false,headingDeg:0,\n  status:'Waiting for ESP32',lastCommandAt:0,arrivals:0\n};\nif (value === 'offline') {\n  st.auto = false;\n  st.robot.online = false;\n  st.robot.lastSeen = 0;\n  st.pose.valid = false;\n  st.status = 'MQTT: robot disconnected; motors must stop locally';\n} else if (value === 'online') {\n  st.auto = false; // require a deliberate START after reconnect\n  st.robot.online = false; // only telemetry heartbeat marks genuinely online\n  st.robot.lastSeen = 0;\n  st.status = 'MQTT connected; waiting for ESP32 status heartbeat';\n}\nflow.set('robotState', st);\nreturn null;\n",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 465,
+    "y": 175,
+    "wires": [
+      []
+    ]
+  },
+  {
+    "id": "mqtt_broker",
+    "type": "mqtt-broker",
+    "name": "Laptop Mosquitto local",
+    "broker": "127.0.0.1",
+    "port": "1883",
+    "clientid": "robot-nodered",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true,
+    "birthTopic": "",
+    "birthQos": "0",
+    "birthPayload": "",
+    "birthMsg": {},
+    "closeTopic": "",
+    "closeQos": "0",
+    "closePayload": "",
+    "closeMsg": {},
+    "willTopic": "",
+    "willQos": "0",
+    "willPayload": "",
+    "willMsg": {}
+  }
+]

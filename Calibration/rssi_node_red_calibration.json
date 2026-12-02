@@ -1,0 +1,134 @@
+{
+  "description": "Calibration based on 3,000 unique raw ESP-NOW RSSI readings from 10 known coordinates.",
+  "beacons": [
+    {
+      "beacon_id": 1,
+      "mac": "02:00:00:00:00:01",
+      "x_m": 9.0,
+      "y_m": 0.0,
+      "A_dBm_at_1m": -43.18982,
+      "pathloss_exponent_n": 1.89803,
+      "r2_on_calibration_points": 0.53711,
+      "rssi_rmse_dBm": 4.87014
+    },
+    {
+      "beacon_id": 2,
+      "mac": "02:00:00:00:00:02",
+      "x_m": 0.0,
+      "y_m": 0.0,
+      "A_dBm_at_1m": -48.29782,
+      "pathloss_exponent_n": 3.46237,
+      "r2_on_calibration_points": 0.73189,
+      "rssi_rmse_dBm": 5.03115
+    },
+    {
+      "beacon_id": 3,
+      "mac": "02:00:00:00:00:03",
+      "x_m": 2.0,
+      "y_m": 11.0,
+      "A_dBm_at_1m": -63.79944,
+      "pathloss_exponent_n": 1.63239,
+      "r2_on_calibration_points": 0.74478,
+      "rssi_rmse_dBm": 4.09052
+    }
+  ],
+  "fingerprints": [
+    {
+      "x_m": 1.5,
+      "y_m": 0.0,
+      "median_rssi_dBm": [
+        -55.0,
+        -53.0,
+        -82.0
+      ]
+    },
+    {
+      "x_m": 2.0,
+      "y_m": 4.5,
+      "median_rssi_dBm": [
+        -54.0,
+        -81.0,
+        -74.0
+      ]
+    },
+    {
+      "x_m": 2.0,
+      "y_m": 6.0,
+      "median_rssi_dBm": [
+        -66.0,
+        -79.0,
+        -69.0
+      ]
+    },
+    {
+      "x_m": 2.0,
+      "y_m": 7.5,
+      "median_rssi_dBm": [
+        -71.0,
+        -81.0,
+        -68.0
+      ]
+    },
+    {
+      "x_m": 2.0,
+      "y_m": 9.0,
+      "median_rssi_dBm": [
+        -65.0,
+        -84.0,
+        -67.0
+      ]
+    },
+    {
+      "x_m": 2.0,
+      "y_m": 10.5,
+      "median_rssi_dBm": [
+        -65.0,
+        -86.0,
+        -64.0
+      ]
+    },
+    {
+      "x_m": 3.0,
+      "y_m": 0.0,
+      "median_rssi_dBm": [
+        -55.0,
+        -67.0,
+        -79.0
+      ]
+    },
+    {
+      "x_m": 4.5,
+      "y_m": 0.0,
+      "median_rssi_dBm": [
+        -50.0,
+        -68.0,
+        -82.0
+      ]
+    },
+    {
+      "x_m": 6.0,
+      "y_m": 0.0,
+      "median_rssi_dBm": [
+        -51.0,
+        -70.0,
+        -84.0
+      ]
+    },
+    {
+      "x_m": 7.5,
+      "y_m": 0.0,
+      "median_rssi_dBm": [
+        -52.0,
+        -68.0,
+        -89.0
+      ]
+    }
+  ],
+  "notes": [
+    "Duplicate uploads were detected with SHA-256; each physical measurement is included once.",
+    "RSSI medians from unique raw files were verified against the supplied summary files.",
+    "Calibration positions lie only along y=0 and x=2; this is not a full 2D training grid.",
+    "RSSI-derived distance alone is not reliable enough to guarantee precise autonomous navigation.",
+    "ESP-NOW transmitter beacons are normally on a channel shared with the receiver Wi-Fi interface."
+  ]
+}
