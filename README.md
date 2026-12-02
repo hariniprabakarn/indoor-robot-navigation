@@ -58,3 +58,5 @@ The physical robot was built and tested, including RSSI acquisition, calibration
 ![Measured RSSI and regression fits for all three beacons](assets/rssi-calibration.png)
 
 Public-copy note: Wi-Fi credentials and beacon MACs are examples; original measurement values are unchanged.
+
+- Harini Prabakaran & Mahalakshmi B
